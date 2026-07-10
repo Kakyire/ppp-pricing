@@ -43,6 +43,7 @@ Dry-run is the default. `--apply` is the only flag that mutates store state.
 In [App Store Connect → Users and Access → Integrations → App Store Connect API](https://appstoreconnect.apple.com/access/integrations/api), generate a key with the **App Manager** role (Admin works too). Apple's docs: [Creating API Keys for App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api).
 
 You'll get:
+
 - A `.p8` private key file (you can only download it once — save it)
 - A **Key ID** (e.g. `ABCD123456`)
 - An **Issuer ID** (UUID, shown at the top of the page)
@@ -102,6 +103,9 @@ python set_ppp_pricing.py --config pricing.json
 # 3. Apply iOS first (smaller blast radius, snapshots automatically).
 python set_ppp_pricing.py --config pricing.json --platform ios --apply
 
+# If the iOS subscription is already approved/live, schedule the price change.
+python set_ppp_pricing.py --config pricing.json --platform ios --apply --start-date 2026-07-12
+
 # 4. Then Android.
 python set_ppp_pricing.py --config pricing.json --platform android --apply
 
@@ -112,6 +116,8 @@ python set_ppp_pricing.py --restore ~/.local/share/ppp-pricing/snapshots/com.exa
 ```
 
 A snapshot is taken automatically before every `--apply` (use `--no-snapshot` to skip — not recommended). Snapshots live under `~/.local/share/ppp-pricing/snapshots/<bundle_id>/` and the script auto-detects platform from the snapshot's contents on `--restore`.
+
+For approved/live iOS subscriptions, App Store Connect treats a price POST without a `startDate` as an initial-price creation and may reject it with `Initial price cannot be created again after subscription is approved.` Pass `--start-date YYYY-MM-DD` to schedule the change instead. Add `--ios-preserve-current-price` only if existing subscribers should keep their current prices.
 
 ---
 
@@ -234,6 +240,7 @@ Apple validates yearly prices against a hidden ~8×–12× ratio of the weekly p
 Google's `monetization.convertRegionPrices` endpoint takes a USD amount and returns the canonical (currency, amount) per region using their internal FX. The script calls this once with `base_usd`, then scales each region by its PPP coefficient and patches.
 
 Two practical wins:
+
 - **Per-region currency mapping is automatic.** Google decides whether Albania gets ALL or USD, whether Argentina gets ARS or USD, etc. The mapping is stable per `regionsVersion` (which the API returns).
 - **Integer-only currencies are auto-detected.** When Google's response has `nanos: 0`, the script knows the currency takes integer amounts only (XOF, JPY, KRW, IDR, VND, …) and rounds appropriately — no hardcoded list of zero-decimal currencies to maintain.
 
@@ -261,10 +268,10 @@ When you create a yearly subscription with the **"Monthly with 12-Month Commitme
 
 Apple's error names are inverted from the natural reading:
 
-| Apple says | Reality |
-|---|---|
+| Apple says                                                  | Reality                                                                     |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `INVALID_PRICE_TOO_HIGH` / `exceeds the allowed commitment` | Your price is **below** the floor Apple set from the weekly-vs-yearly ratio |
-| `lower than the required minimum` / `TOO_LOW` | Your price is **above** the ceiling |
+| `lower than the required minimum` / `TOO_LOW`               | Your price is **above** the ceiling                                         |
 
 The binary-search recovery loop in `apply_ios()` reads both phrasings and walks in the right direction. If you're debugging by hand, just remember: error messages mean the opposite of what they say.
 
@@ -322,15 +329,15 @@ Every `convertRegionPrices` response includes a `regionVersion.version` (e.g. `"
 }
 ```
 
-| Field | Purpose |
-|---|---|
-| `ios_bundle_id` | Your app's bundle identifier in App Store Connect |
-| `android_package` | Your app's package name in Play Console |
-| `products[].name` | Friendly name used in logs and `--products` filter |
-| `products[].ios_subscription_id` | Product ID as registered in App Store Connect |
-| `products[].android_product_id` | Subscription ID in Play Console |
-| `products[].android_base_plan_id` | Base plan ID under that subscription |
-| `products[].base_usd` | Your USD anchor price (the 1.00× tier) |
+| Field                             | Purpose                                            |
+| --------------------------------- | -------------------------------------------------- |
+| `ios_bundle_id`                   | Your app's bundle identifier in App Store Connect  |
+| `android_package`                 | Your app's package name in Play Console            |
+| `products[].name`                 | Friendly name used in logs and `--products` filter |
+| `products[].ios_subscription_id`  | Product ID as registered in App Store Connect      |
+| `products[].android_product_id`   | Subscription ID in Play Console                    |
+| `products[].android_base_plan_id` | Base plan ID under that subscription               |
+| `products[].base_usd`             | Your USD anchor price (the 1.00× tier)             |
 
 **Order matters.** Apple processes products in the order listed in the config, with a 60s pause between. Put your weekly/cheapest product first so its price propagates before yearly's ratio check.
 
@@ -354,14 +361,14 @@ The shipped tiers are loosely based on Steam/Spotify/RevenueCat regional pricing
 
 ### Environment variables
 
-| Var | Purpose | Default |
-|---|---|---|
-| `ASC_KEY_ID` | App Store Connect API key ID | (required for iOS) |
-| `ASC_ISSUER_ID` | App Store Connect issuer UUID | (required for iOS) |
-| `ASC_API_KEY_PATH` | Path to the `.p8` private key | (required for iOS) |
-| `GOOGLE_PLAY_CREDS_PATH` | Path to the Play service account JSON | (required for Android) |
-| `PPP_CACHE_DIR` | Where to cache iOS price points | `~/.cache/ppp-pricing` |
-| `PPP_SNAPSHOTS_DIR` | Where to write snapshots | `~/.local/share/ppp-pricing/snapshots` |
+| Var                      | Purpose                               | Default                                |
+| ------------------------ | ------------------------------------- | -------------------------------------- |
+| `ASC_KEY_ID`             | App Store Connect API key ID          | (required for iOS)                     |
+| `ASC_ISSUER_ID`          | App Store Connect issuer UUID         | (required for iOS)                     |
+| `ASC_API_KEY_PATH`       | Path to the `.p8` private key         | (required for iOS)                     |
+| `GOOGLE_PLAY_CREDS_PATH` | Path to the Play service account JSON | (required for Android)                 |
+| `PPP_CACHE_DIR`          | Where to cache iOS price points       | `~/.cache/ppp-pricing`                 |
+| `PPP_SNAPSHOTS_DIR`      | Where to write snapshots              | `~/.local/share/ppp-pricing/snapshots` |
 
 ---
 

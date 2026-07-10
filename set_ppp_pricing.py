@@ -173,7 +173,7 @@ def asc_get(path: str, token: str, params: dict[str, Any] | None = None) -> dict
             backoff = min(backoff * 2, 60)
             continue
         if r.status_code >= 400:
-            raise RuntimeError(f"ASC GET {path} -> {r.status_code}: {r.text[:500]}")
+            raise RuntimeError(f"ASC GET {path} -> {r.status_code}: {r.text[:2000]}")
         return r.json()
     raise RuntimeError(f"ASC GET {path} -> retries exhausted")
 
@@ -197,7 +197,7 @@ def asc_post(path: str, token: str, body: dict) -> dict:
             backoff = min(backoff * 2, 60)
             continue
         if r.status_code >= 400:
-            raise RuntimeError(f"ASC POST {path} -> {r.status_code}: {r.text[:500]}")
+            raise RuntimeError(f"ASC POST {path} -> {r.status_code}: {r.text[:2000]}")
         return r.json() if r.text else {}
     raise RuntimeError(f"ASC POST {path} -> retries exhausted")
 
@@ -449,7 +449,23 @@ def asc_get_current_prices(token: str, subscription_id: str) -> list[dict]:
     return out
 
 
-def asc_set_price(token: str, subscription_id: str, price_point_id: str, territory_code: str) -> None:
+def asc_set_price(
+    token: str,
+    subscription_id: str,
+    price_point_id: str,
+    territory_code: str,
+    start_date: str | None = None,
+    preserve_current_price: bool | None = None,
+    plan_type: str | None = None,
+) -> None:
+    attributes: dict[str, Any] = {}
+    if start_date:
+        attributes["startDate"] = start_date
+    if preserve_current_price is not None:
+        attributes["preserveCurrentPrice"] = preserve_current_price
+    if plan_type:
+        attributes["planType"] = plan_type
+
     body = {
         "data": {
             "type": "subscriptionPrices",
@@ -460,6 +476,8 @@ def asc_set_price(token: str, subscription_id: str, price_point_id: str, territo
             },
         }
     }
+    if attributes:
+        body["data"]["attributes"] = attributes
     asc_post("/v1/subscriptionPrices", token, body)
 
 
@@ -820,7 +838,12 @@ def take_ios_snapshot(config: dict, output_path: Path) -> None:
     print(f"  saved -> {output_path}")
 
 
-def restore_ios_from_snapshot(snapshot_path: Path) -> None:
+def restore_ios_from_snapshot(
+    snapshot_path: Path,
+    start_date: str | None = None,
+    preserve_current_price: bool | None = None,
+    plan_type: str | None = None,
+) -> None:
     """Re-apply the prices captured in a snapshot file (overwrites current prices)."""
     print(f"\n[restore] restoring iOS prices from {snapshot_path}…")
     snapshot = json.loads(snapshot_path.read_text())
@@ -831,7 +854,15 @@ def restore_ios_from_snapshot(snapshot_path: Path) -> None:
         print(f"[restore] {product_id} ({len(product['prices'])} prices)")
         for entry in product["prices"]:
             try:
-                asc_set_price(token, sub_id, entry["price_point_id"], entry["territory"])
+                asc_set_price(
+                    token,
+                    sub_id,
+                    entry["price_point_id"],
+                    entry["territory"],
+                    start_date=start_date,
+                    preserve_current_price=preserve_current_price,
+                    plan_type=plan_type,
+                )
                 print(f"  restored {entry['territory']}")
             except Exception as e:
                 print(f"  ! {entry['territory']}: {e}")
@@ -839,7 +870,13 @@ def restore_ios_from_snapshot(snapshot_path: Path) -> None:
 
 # ---------- Apply ----------
 
-def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
+def apply_ios(
+    config: dict,
+    rows_by_product: dict[str, list[dict]],
+    start_date: str | None = None,
+    preserve_current_price: bool | None = None,
+    plan_type: str | None = None,
+) -> None:
     """Per-territory apply, processed product-by-product in config order. Apple validates
     yearly prices against the (set or default) weekly price using an ~8x-12x ratio, so we
     process the cheapest product first, sleep for backend propagation, then process the
@@ -875,24 +912,29 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
     print(f"[ios] need price points for {len(needed_iso3)} territories across {len(sub_id_by_name)} subs")
 
     # Helper: load/save per-territory cache file
-    def _terr_cache_path(name: str, iso3: str) -> Path:
-        d = cache_dir / "ios" / name
+    def _terr_cache_path(name: str, subscription_id: str, iso3: str) -> Path:
+        # Price-point IDs embed the App Store subscription ID. Include it in the
+        # cache path so a reused product name cannot load stale IDs for another SKU.
+        d = cache_dir / "ios" / name / subscription_id
         d.mkdir(parents=True, exist_ok=True)
         return d / f"{iso3}.json"
 
-    def _save_terr_cache(name: str, iso3: str, currency: str, pps: list[dict]) -> None:
-        _terr_cache_path(name, iso3).write_text(json.dumps({
+    def _save_terr_cache(name: str, subscription_id: str, iso3: str, currency: str, pps: list[dict]) -> None:
+        _terr_cache_path(name, subscription_id, iso3).write_text(json.dumps({
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "subscription_id": subscription_id,
             "territory": iso3,
             "currency": currency,
             "price_points": pps,
         }, indent=2))
 
-    def _load_terr_cache(name: str, iso3: str) -> tuple[list[dict], str] | None:
-        p = _terr_cache_path(name, iso3)
+    def _load_terr_cache(name: str, subscription_id: str, iso3: str) -> tuple[list[dict], str] | None:
+        p = _terr_cache_path(name, subscription_id, iso3)
         if not p.exists():
             return None
         d = json.loads(p.read_text())
+        if d.get("subscription_id") and d["subscription_id"] != subscription_id:
+            return None
         return d["price_points"], d["currency"]
 
     # Process each subscription
@@ -908,7 +950,7 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
         # Pass 1: load cached territories
         cached_count = 0
         for iso3 in needed_iso3:
-            loaded = _load_terr_cache(name, iso3)
+            loaded = _load_terr_cache(name, sid, iso3)
             if loaded:
                 sub_pps[iso3], sub_cur[iso3] = loaded
                 cached_count += 1
@@ -927,7 +969,7 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
                 if cur:
                     sub_pps[iso3] = derived_pps
                     sub_cur[iso3] = cur
-                    _save_terr_cache(name, iso3, cur, derived_pps)
+                    _save_terr_cache(name, sid, iso3, cur, derived_pps)
                     derived += 1
             if derived:
                 print(f"[ios] {name}: derived {derived} territories from first sub (no fetch)")
@@ -960,7 +1002,7 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
                     derived_pps = asc_derive_pricepoints_for_territory(sub_pps[src_iso], iso3)
                     sub_pps[iso3] = derived_pps
                     sub_cur[iso3] = this_currency
-                    _save_terr_cache(name, iso3, this_currency, derived_pps)
+                    _save_terr_cache(name, sid, iso3, this_currency, derived_pps)
                     print(f"  {iso3} ({this_currency}): derived from {src_iso}")
                 else:
                     target_local = base_usd * USD_TO_LOCAL.get(this_currency, 1.0)
@@ -968,7 +1010,7 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
                     sub_pps[iso3] = pps
                     sub_cur[iso3] = this_currency
                     currencies_seen[this_currency] = iso3
-                    _save_terr_cache(name, iso3, this_currency, pps)
+                    _save_terr_cache(name, sid, iso3, this_currency, pps)
                     print(f"  {iso3} ({this_currency}): fetched {len(pps)} price points")
 
         pps_cache[sid] = sub_pps
@@ -1008,7 +1050,15 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
             for attempt in range(30):
                 pp = ranked[idx]
                 try:
-                    asc_set_price(token, sid, pp["id"], iso3)
+                    asc_set_price(
+                        token,
+                        sid,
+                        pp["id"],
+                        iso3,
+                        start_date=start_date,
+                        preserve_current_price=preserve_current_price,
+                        plan_type=plan_type,
+                    )
                     note = f"${usd_values[idx]:.2f}" if not tried_first else f"walked->${usd_values[idx]:.2f}"
                     return ("ok", name, iso3, note)
                 except RuntimeError as e:
@@ -1019,13 +1069,13 @@ def apply_ios(config: dict, rows_by_product: dict[str, list[dict]]) -> None:
                     elif "lower than the required minimum" in msg or "TOO_LOW" in msg:
                         hi = idx
                     else:
-                        return ("error", name, iso3, msg[:160])
+                        return ("error", name, iso3, msg[:500])
                 if hi - lo <= 1:
                     return ("out_of_range", name, iso3, f"band empty around ${usd_values[idx]:.2f}")
                 idx = (lo + hi) // 2
             return ("out_of_range", name, iso3, "exhausted 30 attempts")
         except Exception as e:
-            return ("error", name, iso3, str(e)[:200])
+            return ("error", name, iso3, str(e)[:500])
 
     total_completed = 0
     total_failed = 0
@@ -1099,7 +1149,25 @@ def main() -> int:
     parser.add_argument("--no-live-fx", action="store_true", help="skip live FX fetch, use hardcoded table")
     parser.add_argument("--products", help="comma-separated product names to limit the run (matches `name` in pricing.json)")
     parser.add_argument("--restore", help="restore prices from a snapshot JSON file (skips price calc)")
+    parser.add_argument("--start-date", dest="start_date", help="YYYY-MM-DD start date for scheduled iOS price changes")
+    parser.add_argument(
+        "--ios-preserve-current-price",
+        action="store_true",
+        help="preserve existing iOS subscriber prices when scheduling a price change",
+    )
+    parser.add_argument(
+        "--ios-plan-type",
+        choices=["UPFRONT", "MONTHLY"],
+        help="iOS billing plan type for price changes that need it",
+    )
     args = parser.parse_args()
+
+    if args.start_date:
+        try:
+            datetime.strptime(args.start_date, "%Y-%m-%d")
+        except ValueError:
+            print("! --start-date must use YYYY-MM-DD format")
+            return 1
 
     if not args.no_live_fx:
         live = fetch_live_fx_rates()
@@ -1114,7 +1182,12 @@ def main() -> int:
             if not asc_credentials_available():
                 print("! App Store Connect credentials not configured (ASC_KEY_ID, ASC_ISSUER_ID, ASC_API_KEY_PATH)")
                 return 1
-            restore_ios_from_snapshot(snap_path)
+            restore_ios_from_snapshot(
+                snap_path,
+                start_date=args.start_date,
+                preserve_current_price=args.ios_preserve_current_price or None,
+                plan_type=args.ios_plan_type,
+            )
         elif "android_package" in snap:
             if not google_credentials_available():
                 print("! Google Play credentials not configured (GOOGLE_PLAY_CREDS_PATH)")
@@ -1159,7 +1232,13 @@ def main() -> int:
             ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             snap_path = _snapshot_dir_for(config["ios_bundle_id"]) / f"ios_{ts}.json"
             take_ios_snapshot(config, snap_path)
-        apply_ios(config, rows_by_product)
+        apply_ios(
+            config,
+            rows_by_product,
+            start_date=args.start_date,
+            preserve_current_price=args.ios_preserve_current_price or None,
+            plan_type=args.ios_plan_type,
+        )
 
     if args.platform in ("android", "both"):
         if not google_credentials_available():
